@@ -1,0 +1,39 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Virtual environments & local secrets
+.venv/
+venv/
+env/
+.env
+.env.*
+
+# Runtime temporary media, thumbnails, and cached video tracks
+runtime/
+uploads/
+output/
+
+# Auto-downloaded ML models (fetched automatically at runtime)
+*.tflite
+*.onnx
+*.tmp
+
+# Local notes, scratch scripts, and AI tooling
+HOW_IT_WORKS.md
+AGENTS.md
+.tokencap/
+scratch/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

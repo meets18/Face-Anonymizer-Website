@@ -1,21 +1,67 @@
+# pyrefly: ignore [missing-import]
 import cv2
+import logging
+import threading
+import urllib.request
+from pathlib import Path
+import mediapipe as mp
+from mediapipe.tasks import python
+from mediapipe.tasks.python import vision
 
 from core.models.face import Face
+
+logger = logging.getLogger(__name__)
+_MODEL_DOWNLOAD_LOCK = threading.Lock()
 
 
 class FaceDetector:
     def __init__(self):
-        cascade_dir = cv2.data.haarcascades
-        self.frontal_detector = cv2.CascadeClassifier(
-            cascade_dir + "haarcascade_frontalface_default.xml"
-        )
-        self.frontal_alt_detector = cv2.CascadeClassifier(
-            cascade_dir + "haarcascade_frontalface_alt2.xml"
-        )
-        self.profile_detector = cv2.CascadeClassifier(
-            cascade_dir + "haarcascade_profileface.xml"
-        )
+        self.frontal_detector = None
+        self.frontal_alt_detector = None
+        self.profile_detector = None
+        if hasattr(cv2, "CascadeClassifier") and hasattr(cv2, "data") and hasattr(cv2.data, "haarcascades"):
+            cascade_dir = cv2.data.haarcascades
+            self.frontal_detector = cv2.CascadeClassifier(
+                cascade_dir + "haarcascade_frontalface_default.xml"
+            )
+            self.frontal_alt_detector = cv2.CascadeClassifier(
+                cascade_dir + "haarcascade_frontalface_alt2.xml"
+            )
+            self.profile_detector = cv2.CascadeClassifier(
+                cascade_dir + "haarcascade_profileface.xml"
+            )
         self.next_id = 0
+        self.mp_detector = None
+        self._lock = threading.Lock()
+
+        try:
+            model_path = Path(__file__).resolve().parent.parent.parent / "blaze_face_short_range.tflite"
+            with _MODEL_DOWNLOAD_LOCK:
+                if not model_path.exists():
+                    logger.info("Downloading MediaPipe face detection model...")
+                    url = "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite"
+                    model_path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_path = model_path.with_suffix(".tmp")
+                    urllib.request.urlretrieve(url, str(tmp_path))
+                    tmp_path.replace(model_path)
+                    logger.info("MediaPipe model downloaded successfully.")
+
+            base_options = python.BaseOptions(model_asset_path=str(model_path))
+            options = vision.FaceDetectorOptions(base_options=base_options)
+            self.mp_detector = vision.FaceDetector.create_from_options(options)
+            logger.info("MediaPipe Face Detector initialized successfully.")
+        except Exception as e:
+            logger.warning(f"Failed to initialize MediaPipe Face Detector: {e}. Falling back to Haar Cascades.")
+            self.mp_detector = None
+
+    def close(self):
+        with self._lock:
+            if self.mp_detector is not None:
+                try:
+                    self.mp_detector.close()
+                except Exception:
+                    pass
+                self.mp_detector = None
 
     def _run_detector(self, detector, image, *, scale_factor, min_neighbors):
         boxes = detector.detectMultiScale(
@@ -116,18 +162,68 @@ class FaceDetector:
             deduped.append(box)
         return deduped
 
-    def detect(self, image):
-        self.next_id = 0
-        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    def detect(self, image, max_width=None):
+        orig_height, orig_width = image.shape[:2]
+        scale = 1.0
+        work_image = image
+        if max_width is not None and orig_width > max_width:
+            scale = max_width / float(orig_width)
+            work_height = max(1, int(round(orig_height * scale)))
+            work_image = cv2.resize(image, (int(max_width), work_height), interpolation=cv2.INTER_AREA)
+
+        inv_scale = 1.0 / scale
+        next_id = 0
+
+        # 1. Try MediaPipe detector first
+        if self.mp_detector is not None:
+            try:
+                rgb_image = cv2.cvtColor(work_image, cv2.COLOR_BGR2RGB)
+                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_image)
+                with self._lock:
+                    if self.mp_detector is None:
+                        raise RuntimeError("MediaPipe detector has been closed.")
+                    result = self.mp_detector.detect(mp_image)
+
+                detected_faces = []
+                for detection in result.detections:
+                    box = detection.bounding_box
+                    raw_bbox = (
+                        int(round(box.origin_x * inv_scale)),
+                        int(round(box.origin_y * inv_scale)),
+                        int(round(box.width * inv_scale)),
+                        int(round(box.height * inv_scale)),
+                    )
+                    clipped = self._clip_box(raw_bbox, orig_width, orig_height)
+                    if clipped is None:
+                        continue
+                    confidence = float(detection.categories[0].score) if detection.categories else 1.0
+
+                    face = Face(next_id, clipped, confidence=confidence)
+                    detected_faces.append(face)
+                    next_id += 1
+                self.next_id = next_id
+                return detected_faces
+            except Exception as e:
+                logger.error(f"Error during MediaPipe detection: {e}. Running fallback Cascades.")
+
+        # 2. Local fallback using tuned OpenCV Haar Cascades (OpenCV 4.x)
+        if (
+            self.frontal_detector is None
+            or self.frontal_alt_detector is None
+            or self.profile_detector is None
+        ):
+            return []
+
+        gray = cv2.cvtColor(work_image, cv2.COLOR_BGR2GRAY)
         normalized = cv2.equalizeHist(gray)
         height, width = normalized.shape[:2]
 
         detections = []
         detector_runs = [
-            (self.frontal_detector, normalized, 1.08, 4),
-            (self.frontal_alt_detector, normalized, 1.05, 4),
-            (self.profile_detector, normalized, 1.08, 3),
-            (self.profile_detector, cv2.flip(normalized, 1), 1.08, 3),
+            (self.frontal_detector, normalized, 1.10, 6),
+            (self.frontal_alt_detector, normalized, 1.05, 6),
+            (self.profile_detector, normalized, 1.10, 5),
+            (self.profile_detector, cv2.flip(normalized, 1), 1.10, 5),
         ]
 
         for detector, source, scale_factor, min_neighbors in detector_runs:
@@ -143,14 +239,15 @@ class FaceDetector:
                 else:
                     detections.append((width - (x + w), y, w, h))
 
-        for angle in (-20, -10, 10, 20):
+        # Tune rotation passes to be very strict to avoid false positives
+        for angle in (-10, 10):
             rotated, matrix = self._rotate_image(normalized, angle)
             for detector in (self.frontal_detector, self.frontal_alt_detector):
                 boxes = self._run_detector(
                     detector,
                     rotated,
-                    scale_factor=1.08,
-                    min_neighbors=3,
+                    scale_factor=1.10,
+                    min_neighbors=6,
                 )
                 for box in boxes:
                     restored_box = self._clip_box(
@@ -164,9 +261,19 @@ class FaceDetector:
         unique_boxes = self._deduplicate(detections)
 
         detected_faces = []
-        for bbox in unique_boxes:
-            face = Face(self.next_id, bbox)
+        for x, y, w, h in unique_boxes:
+            scaled_box = (
+                int(round(x * inv_scale)),
+                int(round(y * inv_scale)),
+                int(round(w * inv_scale)),
+                int(round(h * inv_scale)),
+            )
+            clipped = self._clip_box(scaled_box, orig_width, orig_height)
+            if clipped is None:
+                continue
+            face = Face(next_id, clipped)
             detected_faces.append(face)
-            self.next_id += 1
+            next_id += 1
 
+        self.next_id = next_id
         return detected_faces

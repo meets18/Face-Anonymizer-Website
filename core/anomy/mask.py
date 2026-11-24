@@ -1,9 +1,13 @@
 from pathlib import Path
+from collections import OrderedDict
 
 import cv2
 
+_OVERLAY_CACHE: OrderedDict[tuple[str, int], object] = OrderedDict()
+_OVERLAY_CACHE_MAX = 16
 
-def _load_overlay_image(path_value, width, height):
+
+def _get_cached_overlay(path_value):
     if not path_value:
         return None
 
@@ -11,7 +15,30 @@ def _load_overlay_image(path_value, width, height):
     if not image_path.is_absolute():
         image_path = Path.cwd() / image_path
 
-    overlay = cv2.imread(str(image_path))
+    try:
+        resolved = image_path.resolve()
+        mtime_ns = resolved.stat().st_mtime_ns
+    except OSError:
+        return None
+
+    key = (str(resolved), mtime_ns)
+    cached = _OVERLAY_CACHE.get(key)
+    if cached is not None:
+        _OVERLAY_CACHE.move_to_end(key)
+        return cached
+
+    overlay = cv2.imread(str(resolved))
+    if overlay is None:
+        return None
+
+    _OVERLAY_CACHE[key] = overlay
+    while len(_OVERLAY_CACHE) > _OVERLAY_CACHE_MAX:
+        _OVERLAY_CACHE.popitem(last=False)
+    return overlay
+
+
+def _load_overlay_image(path_value, width, height):
+    overlay = _get_cached_overlay(path_value)
     if overlay is None:
         return None
 

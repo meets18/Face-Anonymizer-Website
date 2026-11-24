@@ -1,7 +1,12 @@
 (function () {
+    const VIDEO_EXTENSIONS = new Set([".mp4", ".mov", ".webm", ".mkv", ".avi"]);
+
     const state = {
         uploadedPath: "",
         outputPath: "",
+        mediaType: "image",
+        videoMeta: null,
+        anonymizeAll: false,
         faces: [],
         selectedIds: new Set(),
         mode: "blur",
@@ -9,6 +14,9 @@
         maskStyle: "black_box",
         maskImagePath: "",
         activeScreen: "upload",
+        isBusy: false,
+        activeJobToken: 0,
+        localPreviewUrl: "",
     };
 
     const elements = {
@@ -17,6 +25,7 @@
         imageFile: document.getElementById("imageFile"),
         selectedFile: document.getElementById("selectedFile"),
         uploadAnalyzeBtn: document.getElementById("uploadAnalyzeBtn"),
+        quickAnonymizeBtn: document.getElementById("quickAnonymizeBtn"),
         processBtn: document.getElementById("processBtn"),
         modeSelect: document.getElementById("modeSelect"),
         pixelateStyle: document.getElementById("pixelateStyle"),
@@ -27,12 +36,18 @@
         maskOptions: document.getElementById("maskOptions"),
         maskImageGroup: document.getElementById("maskImageGroup"),
         originalPreview: document.getElementById("originalPreview"),
+        originalVideoPreview: document.getElementById("originalVideoPreview"),
         processedPreview: document.getElementById("processedPreview"),
+        processedVideoPreview: document.getElementById("processedVideoPreview"),
         originalPlaceholder: document.getElementById("originalPlaceholder"),
         processedPlaceholder: document.getElementById("processedPlaceholder"),
         faceOverlay: document.getElementById("faceOverlay"),
         faceList: document.getElementById("faceList"),
         statusBanner: document.getElementById("statusBanner"),
+        jobProgressWrap: document.getElementById("jobProgressWrap"),
+        jobProgressLabel: document.getElementById("jobProgressLabel"),
+        jobProgressPercent: document.getElementById("jobProgressPercent"),
+        jobProgressBar: document.getElementById("jobProgressBar"),
         downloadOutput: document.getElementById("downloadOutput"),
         selectAllBtn: document.getElementById("selectAllBtn"),
         clearAllBtn: document.getElementById("clearAllBtn"),
@@ -42,6 +57,8 @@
         backToUploadBtn: document.getElementById("backToUploadBtn"),
         toOutputBtn: document.getElementById("toOutputBtn"),
         backToSelectBtn: document.getElementById("backToSelectBtn"),
+        selectSubtitle: document.getElementById("selectSubtitle"),
+        outputSubtitle: document.getElementById("outputSubtitle"),
         screens: Array.from(document.querySelectorAll(".screen-panel[data-screen]")),
     };
 
@@ -59,22 +76,67 @@
         }, splashDuration);
     }
 
+    function detectMediaType(file) {
+        if (!file) {
+            return "image";
+        }
+        if (file.type && file.type.startsWith("video/")) {
+            return "video";
+        }
+        const dotIdx = file.name.lastIndexOf(".");
+        const ext = dotIdx >= 0 ? file.name.slice(dotIdx).toLowerCase() : "";
+        return VIDEO_EXTENSIONS.has(ext) ? "video" : "image";
+    }
+
     function setStatus(message) {
         elements.statusBanner.textContent = message;
     }
 
+    function setProgress(visible, percent = 0, label = "") {
+        if (!elements.jobProgressWrap) {
+            return;
+        }
+        elements.jobProgressWrap.classList.toggle("hidden", !visible);
+        if (!visible) {
+            return;
+        }
+        const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+        elements.jobProgressBar.style.width = `${clamped}%`;
+        elements.jobProgressPercent.textContent = `${clamped}%`;
+        elements.jobProgressLabel.textContent = label || "Processing...";
+    }
+
+    function setBusy(busy) {
+        state.isBusy = busy;
+        elements.uploadAnalyzeBtn.disabled = busy;
+        elements.quickAnonymizeBtn.disabled = busy;
+        updateActions();
+    }
+
     function canOpenSelect() {
-        return Boolean(state.uploadedPath);
+        if (!state.uploadedPath) {
+            return false;
+        }
+        if (state.mediaType === "video" && state.anonymizeAll && state.faces.length === 0) {
+            return false;
+        }
+        return true;
     }
 
     function canOpenOutput() {
-        return Boolean(state.uploadedPath) && state.faces.length > 0 && state.selectedIds.size > 0;
+        if (!state.uploadedPath) {
+            return false;
+        }
+        if (state.mediaType === "video" && state.anonymizeAll) {
+            return true;
+        }
+        return state.faces.length > 0 && state.selectedIds.size > 0;
     }
 
     function updateStepAvailability() {
-        elements.stepNavSelect.disabled = !canOpenSelect();
-        elements.stepNavOutput.disabled = !canOpenOutput();
-        elements.toOutputBtn.disabled = !canOpenOutput();
+        elements.stepNavSelect.disabled = state.isBusy || !canOpenSelect();
+        elements.stepNavOutput.disabled = state.isBusy || !canOpenOutput();
+        elements.toOutputBtn.disabled = state.isBusy || !canOpenOutput();
     }
 
     function showScreen(screenName) {
@@ -108,8 +170,18 @@
         }
     }
 
+    function updateUploadButtonsForFile(file) {
+        const isVideo = detectMediaType(file) === "video";
+        elements.uploadAnalyzeBtn.textContent = isVideo ? "Scan & select faces" : "Upload and continue";
+        elements.quickAnonymizeBtn.classList.toggle("hidden", !file || !isVideo);
+    }
+
     function updateActions() {
-        elements.processBtn.disabled = !canOpenOutput();
+        elements.processBtn.disabled = state.isBusy || !canOpenOutput();
+        elements.backToSelectBtn.textContent =
+            state.mediaType === "video" && state.anonymizeAll && state.faces.length === 0
+                ? "Back to upload"
+                : "Back";
         updateStepAvailability();
     }
 
@@ -125,6 +197,10 @@
     function resetProcessedPreview() {
         elements.processedPreview.classList.remove("visible");
         elements.processedPreview.removeAttribute("src");
+        elements.processedVideoPreview.pause();
+        elements.processedVideoPreview.classList.remove("visible");
+        elements.processedVideoPreview.removeAttribute("src");
+        elements.processedVideoPreview.load();
         elements.processedPlaceholder.classList.remove("hidden");
         elements.downloadOutput.classList.add("hidden");
         state.outputPath = "";
@@ -132,9 +208,13 @@
     }
 
     function resetSelectionState() {
+        state.activeJobToken += 1;
         state.faces = [];
         state.selectedIds = new Set();
         state.uploadedPath = "";
+        state.videoMeta = null;
+        state.anonymizeAll = false;
+        setProgress(false);
         renderFaceList();
         renderFaceOverlay();
         resetProcessedPreview();
@@ -142,12 +222,35 @@
     }
 
     function previewLocalFile(file) {
+        if (state.localPreviewUrl) {
+            URL.revokeObjectURL(state.localPreviewUrl);
+            state.localPreviewUrl = "";
+        }
+
         const localUrl = URL.createObjectURL(file);
-        elements.originalPreview.src = localUrl;
-        elements.originalPreview.classList.add("visible");
+        state.localPreviewUrl = localUrl;
+        const mediaType = detectMediaType(file);
+        state.mediaType = mediaType;
+
+        if (mediaType === "video") {
+            elements.originalPreview.classList.remove("visible");
+            elements.originalPreview.removeAttribute("src");
+            elements.originalVideoPreview.src = localUrl;
+            elements.originalVideoPreview.classList.add("visible");
+            elements.originalVideoPreview.load();
+            elements.selectedFile.textContent = `Selected video: ${file.name}`;
+        } else {
+            elements.originalVideoPreview.pause();
+            elements.originalVideoPreview.classList.remove("visible");
+            elements.originalVideoPreview.removeAttribute("src");
+            elements.originalPreview.src = localUrl;
+            elements.originalPreview.classList.add("visible");
+            elements.originalPreview.onload = () => renderFaceOverlay();
+            elements.selectedFile.textContent = `Selected image: ${file.name}`;
+        }
+
         elements.originalPlaceholder.classList.add("hidden");
-        elements.selectedFile.textContent = `Selected image: ${file.name}`;
-        elements.originalPreview.onload = () => renderFaceOverlay();
+        updateUploadButtonsForFile(file);
     }
 
     function renderFaceList() {
@@ -155,7 +258,7 @@
 
         if (state.faces.length === 0) {
             const emptyMessage = state.uploadedPath
-                ? "No faces were detected in this image."
+                ? `No faces were detected in this ${state.mediaType}.`
                 : "Detected faces will show up here after upload.";
             elements.faceList.innerHTML = `<div class="empty-state">${emptyMessage}</div>`;
             return;
@@ -164,13 +267,27 @@
         state.faces.forEach((face) => {
             const item = document.createElement("label");
             item.className = "face-item";
+
+            const isVideo = state.mediaType === "video";
+            const title = isVideo ? `Person ${face.id + 1}` : `Face ${face.id}`;
+            const caption = isVideo
+                ? `Appears in ${face.frame_count || 1} frame(s) from ${face.first_seen_sec ?? 0}s`
+                : "Anonymize this face in the final image";
+            const thumbMarkup =
+                isVideo && face.thumbnail_url
+                    ? `<img class="face-thumb" src="${face.thumbnail_url}" alt="${title}">`
+                    : "";
+
             item.innerHTML = `
-                <div class="face-meta">
-                    <div class="face-title">Face ${face.id}</div>
-                    <div class="face-caption">Keep this face visible in the final image</div>
+                <div class="face-item-main">
+                    ${thumbMarkup}
+                    <div class="face-meta">
+                        <div class="face-title">${title}</div>
+                        <div class="face-caption">${caption}</div>
+                    </div>
                 </div>
                 <div class="face-toggle">
-                    <span>Keep</span>
+                    <span>Anonymize</span>
                     <input type="checkbox" data-face-id="${face.id}" ${state.selectedIds.has(face.id) ? "checked" : ""}>
                 </div>
             `;
@@ -181,7 +298,7 @@
     function renderFaceOverlay() {
         elements.faceOverlay.innerHTML = "";
 
-        if (!state.faces.length || !elements.originalPreview.naturalWidth) {
+        if (state.mediaType !== "image" || !state.faces.length || !elements.originalPreview.naturalWidth) {
             return;
         }
 
@@ -201,8 +318,8 @@
 
             const box = document.createElement("div");
             box.className = `face-box ${state.selectedIds.has(face.id) ? "selected" : ""}`;
-            box.style.left = `${offsetLeft + (x * scaleX)}px`;
-            box.style.top = `${offsetTop + (y * scaleY)}px`;
+            box.style.left = `${offsetLeft + x * scaleX}px`;
+            box.style.top = `${offsetTop + y * scaleY}px`;
             box.style.width = `${w * scaleX}px`;
             box.style.height = `${h * scaleY}px`;
             box.innerHTML = `<span class="face-badge">Face ${face.id}</span>`;
@@ -220,11 +337,24 @@
         renderFaceOverlay();
 
         if (state.selectedIds.size === 0) {
-            setStatus("No faces selected yet. Choose at least one face to keep before continuing.");
+            setStatus("No faces selected yet. Check at least one face to anonymize before continuing.");
             return;
         }
 
-        setStatus(`${state.selectedIds.size} face(s) marked to stay visible. Continue when you're ready.`);
+        setStatus(`${state.selectedIds.size} face(s) marked for anonymization. Continue when you're ready.`);
+    }
+
+    async function parseJsonResponse(response, fallbackError) {
+        let data = {};
+        try {
+            data = await response.json();
+        } catch (_err) {
+            data = {};
+        }
+        if (!response.ok) {
+            throw new Error(data.error || fallbackError);
+        }
+        return data;
     }
 
     async function uploadFile(file) {
@@ -235,26 +365,60 @@
             method: "POST",
             body: formData,
         });
-        const data = await response.json();
-        if (!response.ok) {
-            throw new Error(data.error || "Upload failed.");
+        return parseJsonResponse(response, "Upload failed.");
+    }
+
+    function sleep(ms) {
+        return new Promise((resolve) => window.setTimeout(resolve, ms));
+    }
+
+    async function pollJob(jobId) {
+        const token = ++state.activeJobToken;
+        setProgress(true, 2, "Queued for processing...");
+
+        while (token === state.activeJobToken) {
+            const response = await fetch(`/jobs/${encodeURIComponent(jobId)}`);
+            const job = await parseJsonResponse(response, "Could not fetch job status.");
+
+            const pct = typeof job.progress === "number" ? job.progress : 0;
+            const msg = job.message || "Processing video...";
+            setProgress(true, pct, msg);
+            setStatus(msg);
+
+            if (job.status === "completed") {
+                setProgress(false);
+                return job.result || {};
+            }
+            if (job.status === "failed") {
+                setProgress(false);
+                throw new Error(job.error || "Video job failed.");
+            }
+
+            await sleep(500);
         }
-        return data;
+
+        throw new Error("Job cancelled.");
     }
 
     async function uploadAndAnalyze(file) {
-        setStatus("Uploading image and looking for faces...");
+        const isVideo = detectMediaType(file) === "video";
+        setStatus(isVideo ? "Uploading video for face scan..." : "Uploading image and looking for faces...");
+
         const uploadData = await uploadFile(file);
         state.uploadedPath = uploadData.filepath;
+        state.mediaType = uploadData.media_type || (isVideo ? "video" : "image");
+        state.videoMeta = uploadData.metadata || null;
+        state.anonymizeAll = false;
 
         const analyzeResponse = await fetch("/analyze", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ filepath: state.uploadedPath }),
         });
-        const analyzeData = await analyzeResponse.json();
-        if (!analyzeResponse.ok) {
-            throw new Error(analyzeData.error || "Analyze failed.");
+        let analyzeData = await parseJsonResponse(analyzeResponse, "Analyze failed.");
+
+        if (analyzeResponse.status === 202 && analyzeData.job_id) {
+            analyzeData = await pollJob(analyzeData.job_id);
         }
 
         state.faces = analyzeData.faces || [];
@@ -264,13 +428,37 @@
         updateActions();
 
         if (state.faces.length === 0) {
-            setStatus("No faces were found. Try a clearer image or a tighter crop.");
+            setStatus(
+                state.mediaType === "video"
+                    ? "No faces were detected in this video."
+                    : "No faces were found. Try a clearer image or a tighter crop."
+            );
             showScreen("select");
             return;
         }
 
-        setStatus(`Image ready. ${state.faces.length} face(s) detected and pre-selected.`);
+        const label = state.mediaType === "video" ? "Video scanned" : "Image ready";
+        setStatus(`${label}. ${state.faces.length} face(s) detected and selected to anonymize.`);
         showScreen("select");
+    }
+
+    async function quickUploadVideo(file) {
+        setStatus("Uploading video for quick anonymize-all...");
+        const uploadData = await uploadFile(file);
+        state.uploadedPath = uploadData.filepath;
+        state.mediaType = uploadData.media_type || "video";
+        state.videoMeta = uploadData.metadata || null;
+        state.anonymizeAll = true;
+        state.faces = [];
+        state.selectedIds = new Set();
+        updateActions();
+
+        const durationNote =
+            state.videoMeta && state.videoMeta.duration_seconds
+                ? ` (${state.videoMeta.duration_seconds}s)`
+                : "";
+        setStatus(`Video uploaded${durationNote}. Pick an output style to anonymize all detected faces.`);
+        showScreen("output");
     }
 
     async function ensureMaskImageUploaded() {
@@ -294,8 +482,16 @@
         return state.maskImagePath;
     }
 
-    async function processImage() {
-        setStatus(`Creating output for ${state.selectedIds.size} selected face(s)...`);
+    async function processMedia() {
+        const isVideo = state.mediaType === "video";
+        setStatus(
+            isVideo
+                ? state.anonymizeAll
+                    ? "Starting video anonymization for all faces..."
+                    : `Starting video anonymization for ${state.selectedIds.size} selected face(s)...`
+                : `Creating output for ${state.selectedIds.size} selected face(s)...`
+        );
+
         const maskImagePath = await ensureMaskImageUploaded();
 
         const response = await fetch("/process", {
@@ -303,7 +499,8 @@
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
                 filepath: state.uploadedPath,
-                allowed_ids: Array.from(state.selectedIds),
+                anonymize_ids: Array.from(state.selectedIds),
+                anonymize_all: state.anonymizeAll,
                 mode: state.mode,
                 options: {
                     pixelate_style: state.pixelateStyle,
@@ -312,22 +509,43 @@
                 },
             }),
         });
-        const data = await response.json();
-        if (!response.ok) {
-            throw new Error(data.error || "Processing failed.");
+        let data = await parseJsonResponse(response, "Processing failed.");
+
+        if (response.status === 202 && data.job_id) {
+            data = await pollJob(data.job_id);
         }
 
-        state.outputPath = data.output;
-        const filename = state.outputPath.split(/[\\/]/).pop();
-        const outputUrl = `/output/${encodeURIComponent(filename)}`;
+        const outputName = data.output_file || data.output || "";
+        state.outputPath = outputName;
+        const filename = outputName.split(/[\\/]/).pop();
+        const outputUrl = data.output_url || `/output/${encodeURIComponent(filename)}`;
 
-        elements.processedPreview.src = outputUrl;
-        elements.processedPreview.classList.add("visible");
+        if (isVideo) {
+            elements.processedPreview.classList.remove("visible");
+            elements.processedPreview.removeAttribute("src");
+            elements.processedVideoPreview.src = outputUrl;
+            elements.processedVideoPreview.classList.add("visible");
+            elements.processedVideoPreview.load();
+            elements.downloadOutput.textContent = "Download video";
+        } else {
+            elements.processedVideoPreview.pause();
+            elements.processedVideoPreview.classList.remove("visible");
+            elements.processedVideoPreview.removeAttribute("src");
+            elements.processedPreview.src = outputUrl;
+            elements.processedPreview.classList.add("visible");
+            elements.downloadOutput.textContent = "Download image";
+        }
+
         elements.processedPlaceholder.classList.add("hidden");
         elements.downloadOutput.href = outputUrl;
+        elements.downloadOutput.setAttribute("download", filename);
         elements.downloadOutput.classList.remove("hidden");
 
-        setStatus("Output ready. Preview it here or download the image.");
+        setStatus(
+            isVideo
+                ? "Video ready. Preview it here (with audio) or download the MP4."
+                : "Output ready. Preview it here or download the image."
+        );
         updateActions();
     }
 
@@ -335,15 +553,21 @@
         elements.imageFile.addEventListener("change", () => {
             const file = elements.imageFile.files[0];
             if (!file) {
-                elements.selectedFile.textContent = "No image selected yet.";
+                elements.selectedFile.textContent = "No file selected yet.";
+                updateUploadButtonsForFile(null);
                 resetSelectionState();
                 showScreen("upload");
                 return;
             }
 
-            previewLocalFile(file);
             resetSelectionState();
-            setStatus("Preview updated. Upload the image when you're ready.");
+            previewLocalFile(file);
+            const isVideo = detectMediaType(file) === "video";
+            setStatus(
+                isVideo
+                    ? "Video selected. Scan & select faces, or use Quick anonymize all."
+                    : "Preview updated. Upload the image when you're ready."
+            );
             showScreen("upload");
         });
 
@@ -393,7 +617,7 @@
 
             const file = elements.imageFile.files[0];
             if (!file) {
-                setStatus("Please choose an image before uploading.");
+                setStatus("Please choose an image or video before uploading.");
                 return;
             }
 
@@ -401,30 +625,51 @@
             resetProcessedPreview();
 
             try {
-                elements.uploadAnalyzeBtn.disabled = true;
+                setBusy(true);
                 await uploadAndAnalyze(file);
             } catch (error) {
+                setProgress(false);
                 setStatus(error.message);
             } finally {
-                elements.uploadAnalyzeBtn.disabled = false;
-                updateActions();
+                setBusy(false);
+            }
+        });
+
+        elements.quickAnonymizeBtn.addEventListener("click", async () => {
+            const file = elements.imageFile.files[0];
+            if (!file || detectMediaType(file) !== "video") {
+                setStatus("Select a video file to use Quick anonymize all.");
+                return;
+            }
+
+            previewLocalFile(file);
+            resetProcessedPreview();
+
+            try {
+                setBusy(true);
+                await quickUploadVideo(file);
+            } catch (error) {
+                setProgress(false);
+                setStatus(error.message);
+            } finally {
+                setBusy(false);
             }
         });
 
         elements.processBtn.addEventListener("click", async () => {
             if (!canOpenOutput()) {
-                setStatus("Upload an image and keep at least one face before creating output.");
+                setStatus("Select at least one face to anonymize before creating output.");
                 return;
             }
 
             try {
-                elements.processBtn.disabled = true;
-                await processImage();
+                setBusy(true);
+                await processMedia();
             } catch (error) {
+                setProgress(false);
                 setStatus(error.message);
             } finally {
-                elements.processBtn.disabled = false;
-                updateActions();
+                setBusy(false);
             }
         });
 
@@ -439,7 +684,7 @@
             renderFaceList();
             updateActions();
             renderFaceOverlay();
-            setStatus(`All ${state.selectedIds.size} face(s) selected.`);
+            setStatus(`All ${state.selectedIds.size} face(s) marked for anonymization.`);
         });
 
         elements.clearAllBtn.addEventListener("click", () => {
@@ -447,21 +692,27 @@
             renderFaceList();
             updateActions();
             renderFaceOverlay();
-            setStatus("Selection cleared. Choose the faces you want to keep.");
+            setStatus("Selection cleared. Check the faces you want to anonymize.");
         });
 
         elements.stepNavUpload.addEventListener("click", () => showScreen("upload"));
         elements.stepNavSelect.addEventListener("click", () => showScreen("select"));
         elements.stepNavOutput.addEventListener("click", () => showScreen("output"));
         elements.backToUploadBtn.addEventListener("click", () => showScreen("upload"));
-        elements.backToSelectBtn.addEventListener("click", () => showScreen("select"));
+        elements.backToSelectBtn.addEventListener("click", () => {
+            if (canOpenSelect()) {
+                showScreen("select");
+            } else {
+                showScreen("upload");
+            }
+        });
         elements.toOutputBtn.addEventListener("click", () => {
             if (!canOpenOutput()) {
-                setStatus("Keep at least one detected face selected before continuing.");
+                setStatus("Select at least one detected face to anonymize before continuing.");
                 return;
             }
             showScreen("output");
-            setStatus("Choose an output style, then create the final image.");
+            setStatus("Choose an output style, then create the final output.");
         });
 
         window.addEventListener("resize", renderFaceOverlay);
@@ -471,10 +722,11 @@
     function init() {
         runSplashSequence();
         renderFaceList();
+        updateUploadButtonsForFile(null);
         updateActions();
         updateModeUI();
         showScreen("upload");
-        setStatus("Choose an image to begin.");
+        setStatus("Choose an image or video to begin.");
         initEvents();
     }
 

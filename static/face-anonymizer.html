@@ -57,7 +57,7 @@
         <main>
             <section class="intro-band">
                 <div class="intro-copy">
-                    <p class="intro-lead">Drop in a photo, choose the faces to keep, and export the result in a calmer workflow.</p>
+                    <p class="intro-lead">Drop in a photo or video, choose the faces to anonymize, and export the result in a calmer workflow.</p>
                 </div>
                 <div class="monkey-stage" aria-hidden="true">
                     <div class="stage-screen"></div>
@@ -102,31 +102,42 @@
                 </button>
             </nav>
 
-            <p class="status-banner" id="statusBanner">Choose an image to begin.</p>
+            <p class="status-banner" id="statusBanner">Choose an image or video to begin.</p>
+
+            <div class="job-progress hidden" id="jobProgressWrap" aria-live="polite">
+                <div class="job-progress-meta">
+                    <span id="jobProgressLabel">Working...</span>
+                    <span id="jobProgressPercent">0%</span>
+                </div>
+                <div class="job-progress-track">
+                    <div class="job-progress-bar" id="jobProgressBar"></div>
+                </div>
+            </div>
 
             <section class="screen-panel screen-panel-active" id="upload-screen" data-screen="upload">
                 <div class="screen-copy">
-                    <h2>Upload a photo</h2>
-                    <p>Start with one image. We will preview it first, then find the faces for you.</p>
+                    <h2>Upload a photo or video</h2>
+                    <p>Start with an image or a short video clip. For videos, scan and select individual people or jump straight to anonymizing everyone.</p>
                     <div class="helper-card">
                         <strong>Helpful tip</strong>
-                        <p>Clear faces and good lighting help the detector do its best work. Supported files: JPG, JPEG, PNG, BMP, and WEBP.</p>
+                        <p>Photos: JPG, JPEG, PNG, BMP, WEBP. Videos: MP4, MOV, WEBM, MKV, AVI (up to 100 MB &amp; 2 minutes, original audio preserved).</p>
                     </div>
                 </div>
 
                 <form id="uploadForm" class="upload-panel">
                     <label class="upload-dropzone" for="imageFile">
-                        <input id="imageFile" name="file" type="file" accept="image/*" required>
+                        <input id="imageFile" name="file" type="file" accept="image/*,video/mp4,video/quicktime,video/webm,video/x-matroska,video/x-msvideo" required>
                         <span class="dropzone-icon" aria-hidden="true">+</span>
-                        <span class="dropzone-title">Pick an image</span>
+                        <span class="dropzone-title">Pick a photo or video</span>
                         <span class="dropzone-subtitle">Drag it here or click to browse</span>
-                        <span class="dropzone-meta">Supports JPG, JPEG, PNG, BMP, and WEBP</span>
+                        <span class="dropzone-meta">Images (JPG, PNG, WEBP) or Videos (MP4, MOV, WEBM)</span>
                     </label>
 
-                    <div class="selected-file" id="selectedFile">No image selected yet.</div>
+                    <div class="selected-file" id="selectedFile">No file selected yet.</div>
 
                     <div class="upload-actions">
                         <button class="btn btn-primary" id="uploadAnalyzeBtn" type="submit">Upload and continue</button>
+                        <button class="btn btn-secondary hidden" id="quickAnonymizeBtn" type="button">Quick anonymize all</button>
                     </div>
                 </form>
             </section>
@@ -134,11 +145,11 @@
             <section class="screen-panel" id="select-screen" data-screen="select">
                 <div class="panel-header panel-header-stacked">
                     <div>
-                        <h2>Select faces to keep</h2>
-                        <p>We highlight each detected face. Keep checked faces visible in the final image.</p>
+                        <h2>Select faces to anonymize</h2>
+                        <p id="selectSubtitle">Checked faces will be anonymized in the final output. Uncheck anyone you want to keep visible.</p>
                     </div>
                     <div class="panel-actions">
-                        <button class="btn btn-secondary" id="selectAllBtn" type="button">Select all</button>
+                        <button class="btn btn-secondary" id="selectAllBtn" type="button">Anonymize all</button>
                         <button class="btn btn-ghost" id="clearAllBtn" type="button">Clear</button>
                     </div>
                 </div>
@@ -147,8 +158,9 @@
                     <article class="panel preview-panel compact-panel">
                         <div class="preview-frame" id="select">
                             <img id="originalPreview" alt="Original upload preview">
+                            <video id="originalVideoPreview" controls muted playsinline></video>
                             <div class="face-overlay" id="faceOverlay"></div>
-                            <div class="preview-placeholder" id="originalPlaceholder">Your uploaded image will appear here.</div>
+                            <div class="preview-placeholder" id="originalPlaceholder">Your uploaded photo or video will appear here.</div>
                         </div>
                     </article>
 
@@ -170,7 +182,7 @@
                 <div class="panel-header panel-header-stacked">
                     <div>
                         <h2>Choose the output style</h2>
-                        <p>Pick how hidden faces should look, then generate the final image.</p>
+                        <p id="outputSubtitle">Pick how anonymized faces should look, then generate the final output.</p>
                     </div>
                 </div>
 
@@ -219,6 +231,7 @@
                         <div class="mini-heading">Preview</div>
                         <div class="preview-frame output-frame">
                             <img id="processedPreview" alt="Processed image preview">
+                            <video id="processedVideoPreview" controls playsinline></video>
                             <div class="preview-placeholder" id="processedPlaceholder">Your final anonymized output will appear here.</div>
                         </div>
                     </article>
@@ -228,7 +241,7 @@
                     <button class="btn btn-ghost" id="backToSelectBtn" type="button">Back</button>
                     <div class="output-actions">
                         <button class="btn btn-primary" id="processBtn" type="button" disabled>Create output</button>
-                        <a class="btn btn-secondary hidden" id="downloadOutput" download>Download image</a>
+                        <a class="btn btn-secondary hidden" id="downloadOutput" download>Download output</a>
                     </div>
                 </div>
             </section>
@@ -238,4 +251,3 @@
     <script src="/static/js/workspace-ui.js"></script>
 </body>
 </html>
-
